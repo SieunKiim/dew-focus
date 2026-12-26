@@ -9,12 +9,90 @@ private func check(_ passed: Bool, line: UInt = #line) {
 @main enum Checks {
     static func main() async throws {
         try await filterAndDeduplicate()
+        try await forwardedApps()
+        checkSignals()
+        try await checkConcurrentLogReaders()
         try await changesAndRestarts()
         try await hiddenAndVisibleDeliveries()
         try await interruptedRead()
         try await failuresDoNotCreateFilesOrSilentlyPass()
         print("DewChecks passed — filtering, deduplication, baselines, hidden deliveries, recovery, schema and read-only access")
     }
+}
+
+@MainActor
+private func checkConcurrentLogReaders() async throws {
+    let banner = Pipe()
+    let signal = Pipe()
+    var banners = [String]()
+    var apps = [String]()
+    let idle = Task { await readLogLines(from: banner) { banners.append($0) } }
+    try await Task.sleep(for: .milliseconds(100))
+    let active = Task {
+        await readLogLines(from: signal) { line in
+            if let app = NotificationSignal.app(in: line, selected: ["com.burbn.instagram"]) {
+                apps.append(app)
+            }
+        }
+    }
+    let event = #"{"eventMessage":"Notifying PowerLog of Focus interruption suppression event: bundleIdentifier=com.burbn.instagram suppression=2"}"#
+    let bytes = Data((event + "\n").utf8)
+    try signal.fileHandleForWriting.write(contentsOf: bytes.prefix(32))
+    try await Task.sleep(for: .milliseconds(20))
+    try signal.fileHandleForWriting.write(contentsOf: bytes.dropFirst(32))
+    for _ in 0..<100 where apps.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    check(apps == ["com.burbn.instagram"] && banners.isEmpty)
+    try banner.fileHandleForWriting.write(contentsOf: Data("one\ntwo\n".utf8))
+    for _ in 0..<100 where banners.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+    check(banners == ["one", "two"])
+    idle.cancel()
+    await idle.value
+    try banner.fileHandleForWriting.close()
+    try signal.fileHandleForWriting.close()
+    await active.value
+    print("Independent banner and signal readers passed, including suppression=2 and cancellation")
+}
+
+func checkSignals() {
+    let selected: Set<String> = ["com.burbn.instagram"]
+    let sample = #"{"eventMessage":"Notifying PowerLog of Focus interruption suppression event: bundleIdentifier=com.burbn.instagram suppression=0"}"#
+    check(NotificationSignal.app(in: sample, selected: selected) == "com.burbn.instagram")
+    check(NotificationSignal.app(in: sample, selected: ["com.apple.ScreenContinuity"]) == nil)
+    check(NotificationSignal.app(in: sample.replacingOccurrences(of: "=0", with: "=1"), selected: selected) != nil)
+    check(NotificationSignal.app(in: "invalid", selected: selected) == nil)
+    check(NotificationSignal.predicate(for: []) == nil)
+    check(NotificationSignal.predicate(for: ["a\" OR TRUEPREDICATE"]) == nil)
+    check(NotificationSignal.predicate(for: selected)?.contains("com.burbn.instagram suppression=") == true)
+    var pairs = DeliveryPairs()
+    check(pairs.isNew("A", viaLog: true, now: 1))
+    check(pairs.isNew("B", viaLog: false, now: 1))
+    check(!pairs.isNew("B", viaLog: true, now: 1.1))
+    check(pairs.isNew("A", viaLog: true, now: 1.3))
+    check(!pairs.isNew("A", viaLog: false, now: 1.4))
+    check(!pairs.isNew("A", viaLog: false, now: 1.4))
+    check(pairs.isNew("A", viaLog: false, now: 1.5))
+    check(pairs.isNew("A", viaLog: true, now: 4))
+    print("Notification signals passed: scope, filtering and cross-source pairing")
+}
+
+func forwardedApps() async throws {
+    let fixture = try Fixture()
+    let feed = NotificationFeed(url: fixture.url)
+    let instagram = "com.burbn.instagram"
+    let mirroring = "com.apple.ScreenContinuity"
+    try fixture.exec("""
+        INSERT INTO app VALUES (3,'com.burbn.instagram'), (4,'com.apple.ScreenContinuity');
+        INSERT INTO record VALUES (3,21,1), (3,22,0);
+        """)
+    check(try await feed.sourceIDs() == [instagram, "second", "first"])
+    check(try await feed.poll([mirroring]).isEmpty)
+    try fixture.exec("INSERT INTO record VALUES (3,23,1)")
+    check(try await feed.poll([mirroring]).isEmpty)
+    check(try await feed.poll([instagram]).isEmpty)
+    _ = try await feed.sourceIDs()
+    try fixture.exec("INSERT INTO record VALUES (4,24,1), (3,25,0), (2,26,0)")
+    check(try await feed.poll([instagram]).map(\.app) == [instagram])
+    check(try await feed.poll([instagram]).isEmpty)
 }
 
 private final class Fixture {

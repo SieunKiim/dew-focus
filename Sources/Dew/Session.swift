@@ -6,7 +6,20 @@ import UserNotifications
 struct AppEntry: Identifiable {
     let id: String
     let name: String
-    let url: URL
+    let url: URL?
+    static let instagram = "com.burbn.instagram"
+    static let mirroring = "com.apple.ScreenContinuity"
+
+    static func source(_ id: String) -> AppEntry {
+        AppEntry(id: id, name: id == instagram ? "Instagram" : id, url: nil)
+    }
+
+    func matches(_ query: String) -> Bool {
+        query.isEmpty || name.localizedCaseInsensitiveContains(query)
+            || id.localizedCaseInsensitiveContains(query)
+            || (id == Self.instagram && "인스타그램".contains(query))
+            || (url == nil && id == Self.instagram && "iPhone 아이폰".localizedCaseInsensitiveContains(query))
+    }
 
     static func installed() -> [AppEntry] {
         let fm = FileManager.default
@@ -55,10 +68,20 @@ struct AppSelection {
         let entries: [AppEntry]
     }
 
-    func groups(in apps: [AppEntry], matching query: String) -> [Group] {
+    func groups(in apps: [AppEntry], matching query: String, sources: [String]? = nil) -> [Group] {
+        let installed = Dictionary(uniqueKeysWithValues: apps.map { ($0.id, $0) })
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let sources {
+            let rows = sources.map { installed[$0] ?? AppEntry.source($0) }.filter { $0.matches(search) }
+            return rows.isEmpty ? [] : [Group(id: "알림 기록에 있는 앱", entries: rows)]
+        }
         // Older versions stored only an unordered set. Preserve the installed
         // apps' name order for entries that have no change history.
-        let matches = apps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+        var extra = selected.union(recent).subtracting(installed.keys)
+        if installed[AppEntry.instagram] == nil && (!search.isEmpty || selected.contains(AppEntry.mirroring)) {
+            extra.insert(AppEntry.instagram)
+        }
+        let matches = (apps + extra.sorted().map(AppEntry.source)).filter { $0.matches(search) }
         let lookup = Dictionary(uniqueKeysWithValues: matches.map { ($0.id, $0) })
         let changed = recent.compactMap { lookup[$0] }
         let known = Set(recent)
@@ -66,7 +89,8 @@ struct AppSelection {
         return [
             Group(id: "선택한 앱", entries: (changed + other).filter { selected.contains($0.id) }),
             Group(id: "최근 끈 앱", entries: changed.filter { !selected.contains($0.id) }),
-            Group(id: "다른 앱", entries: other.filter { !selected.contains($0.id) })
+            Group(id: "iPhone 앱 추천", entries: other.filter { $0.url == nil && !selected.contains($0.id) }),
+            Group(id: "다른 앱", entries: other.filter { $0.url != nil && !selected.contains($0.id) })
         ].filter { !$0.entries.isEmpty }
     }
 }
@@ -81,6 +105,30 @@ final class Session: ObservableObject {
     func selectApp(_ id: String, enabled: Bool) {
         guard permissionsReady else { return }
         selection.set(id, enabled: enabled)
+        if self.enabled { startSignals() }
+    }
+
+    func notificationSources() async throws -> [String] {
+        guard permissionsReady else { throw FeedError.access }
+        let ids = try await NotificationFeed(url: feedURL).sourceIDs()
+        return ids.filter { $0 != testID }
+    }
+
+    private let cover = BannerCover()
+    @Published private(set) var coverStatus: String?
+    @Published var coverBanners = UserDefaults.standard.object(forKey: "coverBanners") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(coverBanners, forKey: "coverBanners")
+            updateCover()
+        }
+    }
+
+    private func updateCover() {
+        cover.stop()
+        coverStatus = nil
+        guard enabled, coverBanners, feedURL == NotificationFeed.systemURL else { return }
+        cover.report = { [weak self] status in self?.coverStatus = status }
+        cover.start()
     }
 
     @Published var automatic = UserDefaults.standard.bool(forKey: "shortcuts") {
@@ -145,6 +193,65 @@ final class Session: ObservableObject {
     }
 
     private var monitor: Task<Void, Never>?
+    private var signalTask: Task<Void, Never>?
+    private var signalProcess: Process?
+    private var pairs = DeliveryPairs()
+    private var lastRipple = -TimeInterval.infinity
+    @Published private(set) var signalStatus: String?
+
+    private func stopSignals() {
+        signalTask?.cancel()
+        signalTask = nil
+        if let process = signalProcess, process.isRunning { process.terminate() }
+        signalProcess = nil
+        signalStatus = nil
+    }
+
+    private func startSignals() {
+        stopSignals()
+        guard feedURL == NotificationFeed.systemURL, !selected.isEmpty else { return }
+        signalStatus = "보조 감지 불가 · 알림 저장소만 사용 중"
+        guard let predicate = NotificationSignal.predicate(for: selected) else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        process.arguments = ["stream", "--style", "ndjson", "--level", "info", "--predicate", predicate]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do { try process.run() } catch { return }
+        signalProcess = process
+        signalStatus = "보조 감지 중 · 선택한 앱의 알림 신호만 확인"
+        signalTask = Task { [weak self] in
+            defer {
+                if process.isRunning { process.terminate() }
+                if self?.signalProcess === process {
+                    self?.signalStatus = "보조 감지 중단 · 알림 저장소만 사용 중"
+                    self?.signalProcess = nil
+                }
+            }
+            await readLogLines(from: pipe) { [weak self] line in
+                guard let self, self.enabled, self.signalProcess === process else { return }
+                guard let app = NotificationSignal.app(in: line, selected: self.selected) else { return }
+                self.signalStatus = "최근 알림 신호 · " + (self.apps.first { $0.id == app }?.name ?? AppEntry.source(app).name)
+                self.receive([app], viaLog: true)
+            }
+        }
+    }
+
+    private func receive(_ apps: [String], viaLog: Bool, test: Bool = false) {
+        guard enabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        var added = 0
+        for app in apps where selected.contains(app) {
+            if pairs.isNew(app, viaLog: viaLog, now: now) { added += 1 }
+        }
+        count += added
+        guard test || (added > 0 && now - lastRipple >= 2.2) else { return }
+        guard refreshCapture() else { return }
+        lastRipple = now
+        ripple.show()
+    }
     private var testTask: Task<Void, Never>?
     private var testDeadline: Date?
     private let testID = Bundle.main.bundleIdentifier ?? "local.dew.focus"
@@ -226,8 +333,12 @@ final class Session: ObservableObject {
                     startedFocus = true
                 }
                 count = 0
+                pairs = DeliveryPairs()
+                lastRipple = -.infinity
                 testResult = nil
                 state = .on
+                updateCover()
+                startSignals()
                 monitor = Task { await observe(feed) }
                 didStart?()
             } catch {
@@ -239,7 +350,6 @@ final class Session: ObservableObject {
 
     private func observe(_ feed: NotificationFeed) async {
         var retries = 0
-        var lastRipple = Date.distantPast
         var lastCaptureCheck = Date.distantPast
         while !Task.isCancelled {
             do {
@@ -263,12 +373,7 @@ final class Session: ObservableObject {
                         testDeadline = nil
                     }
                 }
-                if !matches.isEmpty { count += matches.count }
-                if testMatch || (!matches.isEmpty && now.timeIntervalSince(lastRipple) >= 2.2) {
-                    guard refreshCapture() else { return }
-                    lastRipple = now
-                    ripple.show()
-                }
+                receive(matches.map(\.app), viaLog: false, test: testMatch)
             } catch {
                 guard !Task.isCancelled else { return }
                 retries += 1
@@ -290,6 +395,9 @@ final class Session: ObservableObject {
 
     func stop(completion: (() -> Void)? = nil) {
         monitor?.cancel()
+        cover.stop()
+        coverStatus = nil
+        stopSignals()
         testTask?.cancel()
         testDeadline = nil
         ripple.hide()

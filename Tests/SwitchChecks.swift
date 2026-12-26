@@ -36,11 +36,45 @@ struct SwitchChecks {
         selection = AppSelection(defaults: store)
         precondition(ids() == [["9","1","2"], ["8","7","6","4","3"], ["0","5"]])
         precondition(ids("missing").isEmpty)
+        selection.set(AppEntry.mirroring, enabled: true)
+        precondition(ids().flatMap { $0 }.contains(AppEntry.instagram))
+        selection.set(AppEntry.mirroring, enabled: false)
+        for term in ["인스타", "Instagram", "com.burbn.instagram", "아이폰"] {
+            precondition(ids(term) == [["com.burbn.instagram"]])
+        }
+        let remote = "mobile.example.chat"
+        let found = selection.groups(in: apps, matching: "", sources: [remote, "5"])
+        precondition(found.first?.entries.map(\.id) == [remote, "5"])
+        precondition(ids("chat").isEmpty)
+        selection.set(remote, enabled: true)
+        selection.set(AppEntry.instagram, enabled: true)
+        selection = AppSelection(defaults: store)
+        precondition(ids().first?.prefix(2) == [AppEntry.instagram, remote])
+        selection.set(remote, enabled: false)
+        precondition(ids()[1].first == remote)
+        let native = AppEntry(id: AppEntry.instagram, name: "Instagram", url: URL(fileURLWithPath: "/"))
+        let matches = selection.groups(in: apps + [native], matching: "인스타").flatMap(\.entries)
+        precondition(matches.count == 1 && matches.first?.url != nil)
         print("App selection passed: legacy selection, recency, filtering, toggles and reload")
     }
 
     static func main() async throws {
         checkPicker()
+        var cover = BannerLifetime()
+        precondition(!cover.keepCover(visible: true, now: 0))
+        cover.start(now: 10)
+        precondition(cover.keepCover(visible: false, now: 10.1))
+        precondition(!cover.keepCover(visible: false, now: 10.5))
+        cover.start(now: 20)
+        precondition(cover.keepCover(visible: true, now: 25))
+        precondition(cover.keepCover(visible: false, now: 25.1))
+        precondition(!cover.keepCover(visible: false, now: 25.5))
+        cover.start(now: 30)
+        precondition(cover.keepCover(visible: true, now: 36))
+        cover.start(now: 36)
+        precondition(cover.keepCover(visible: true, now: 39))
+        precondition(!cover.keepCover(visible: true, now: 44))
+        print("Banner cover passed: delayed appearance, dismissal, repeated arrivals and time limit")
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         var allowed = false
         var setupOpened = false

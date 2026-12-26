@@ -1,40 +1,61 @@
 import AppKit
 import ScreenCaptureKit
 
-/// Owned by a single ripple. The stream only supplies the top-right crop,
-/// with Dew's windows removed to prevent the lens from sampling itself.
+/// Live top-right crop. Exclude Dew and the system banner from both surfaces.
 @MainActor
 final class CornerCapture: NSObject, SCStreamOutput, SCStreamDelegate {
-    private weak var view: WaterView?
+    private var deliver: ((CVPixelBuffer?) -> Void)?
     private var active: SCStream?
     private var startup: Task<Void, Never>?
 
-    init(view: WaterView, screen: NSScreen, side: CGFloat, windowID: CGWindowID) {
+    static let centerID = "com.apple.notificationcenterui"
+
+    convenience init(view: WaterView, screen: NSScreen, side: CGFloat, windowID: CGWindowID) {
+        self.init(screen: screen, size: CGSize(width: side, height: side), windowID: windowID,
+                  masking: false) { [weak view] frame in view?.update(frame) }
+    }
+
+    init(screen: NSScreen, size: CGSize, windowID: CGWindowID, masking: Bool,
+         deliver: @escaping (CVPixelBuffer?) -> Void) {
         super.init()
-        self.view = view
+        self.deliver = deliver
         guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return }
         let id = number.uint32Value
-        let rect = CGRect(x: screen.frame.width - side, y: 0, width: side, height: side)
-        let pixels = Int((side * screen.backingScaleFactor).rounded())
+        let rect = CGRect(x: screen.frame.width - size.width, y: 0, width: size.width, height: size.height)
+        let scale = screen.backingScaleFactor
         startup = Task { [weak self] in
             do {
                 let content = try await SCShareableContent.current
                 guard !Task.isCancelled, let self,
                       let display = content.displays.first(where: { $0.displayID == id }) else { return }
-                let filter: SCContentFilter
+                let centers = content.applications.filter { $0.bundleIdentifier == Self.centerID }
+                guard !masking || !centers.isEmpty else { deliver(nil); return }
+                var excluded = centers
+                var windows = [SCWindow]()
                 if let dew = content.applications.first(where: { $0.processID == getpid() }) {
-                    filter = SCContentFilter(display: display, excludingApplications: [dew], exceptingWindows: [])
+                    excluded.append(dew)
                 } else if let overlay = content.windows.first(where: { $0.windowID == windowID }) {
-                    filter = SCContentFilter(display: display, excludingWindows: [overlay])
+                    windows.append(overlay)
                 } else {
+                    deliver(nil)
                     return
+                }
+                // exceptingWindows would re-include windows. Use a window filter
+                // when ScreenCaptureKit has no application entry for Dew.
+                let filter: SCContentFilter
+                if windows.isEmpty {
+                    filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
+                } else {
+                    windows += content.windows.filter { $0.owningApplication?.bundleIdentifier == Self.centerID }
+                    guard !masking || windows.count > 1 else { deliver(nil); return }
+                    filter = SCContentFilter(display: display, excludingWindows: windows)
                 }
                 if #available(macOS 14.2, *) { filter.includeMenuBar = true }
                 let config = SCStreamConfiguration()
                 config.sourceRect = rect
-                config.width = pixels
-                config.height = pixels
-                config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+                config.width = Int((size.width * scale).rounded())
+                config.height = Int((size.height * scale).rounded())
+                config.minimumFrameInterval = CMTime(value: 1, timescale: masking ? 30 : 60)
                 config.queueDepth = 3
                 config.showsCursor = false
                 config.capturesAudio = false
@@ -46,7 +67,7 @@ final class CornerCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 try await stream.startCapture()
                 if Task.isCancelled { try? await stream.stopCapture() }
             } catch {
-                self?.view?.update(nil)
+                self?.deliver?(nil)
             }
         }
     }
@@ -54,8 +75,7 @@ final class CornerCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() {
         startup?.cancel()
         startup = nil
-        view?.update(nil)
-        view = nil
+        deliver = nil
         if let stream = active {
             active = nil
             try? stream.removeStreamOutput(self, type: .screen)
@@ -64,7 +84,7 @@ final class CornerCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Task { @MainActor [weak self] in self?.view?.update(nil) }
+        Task { @MainActor [weak self] in self?.deliver?(nil) }
     }
 
     nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer,
@@ -76,7 +96,7 @@ final class CornerCapture: NSObject, SCStreamOutput, SCStreamDelegate {
               status != .idle else { return }
         MainActor.assumeIsolated {
             guard active === stream else { return }
-            view?.update(status == .complete || status == .started ? sample.imageBuffer : nil)
+            deliver?(status == .complete || status == .started ? sample.imageBuffer : nil)
         }
     }
 }

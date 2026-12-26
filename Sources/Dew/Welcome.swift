@@ -34,9 +34,10 @@ struct Welcome: View {
                     if ready {
                         Divider()
                         AppPicker(session: session, listHeight: 132)
-                        Text("기본 배너도 숨기려면 집중 모드를 켜세요. 물결을 받을 앱도 집중 모드의 허용 목록에서는 빼 주세요.")
+                        Toggle("기본 배너 가리기", isOn: $session.coverBanners).disabled(session.busy)
+                        Text("배너가 뜨면 화면 오른쪽 위를 잠시 캡처해 배경으로 덮어요. 내용이 잠깐 보일 수 있어요.")
                             .font(.callout).foregroundStyle(.secondary)
-                        Button("집중 모드 설정 열기") { settings("com.apple.Focus-Settings.extension") }
+                        Button("Mac 알림 설정 열기") { settings("com.apple.Notifications-Settings.extension") }
                             .buttonStyle(.link)
                     } else if !checking {
                         Divider()
@@ -90,9 +91,9 @@ struct Welcome: View {
     private var screen: some View {
         VStack(alignment: .leading, spacing: 9) {
             heading("화면 기록", icon: "water.waves", granted: session.canCapture)
-            Text("물결이 퍼질 때만 화면 오른쪽 위를 굴절시켜요. 화면을 저장하거나 전송하지 않아요.")
+            Text("물결을 그리거나 배너를 가릴 때 화면 오른쪽 위를 사용해요. 화면을 저장하거나 전송하지 않아요.")
                 .foregroundStyle(.secondary)
-            if reduced { Text("동작 줄이기가 켜져 있어 화면 캡처 없이 빛으로 알려요.") }
+            if reduced { Text("동작 줄이기에서는 물결 대신 빛이 떠요. 배너 가리기에는 화면 기록을 사용해요.") }
             if !checking && !session.canCapture {
                 Button("화면 기록 권한 허용하기", action: session.requestCapture)
                     .buttonStyle(.borderedProminent)
