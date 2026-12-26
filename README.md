@@ -2,9 +2,9 @@
 
 집중하고 있을 때, 기다리던 앱에서 알림이 오면 화면 오른쪽 위에 물방울이 톡 떨어집니다. 잔물결이 잠깐 화면을 일렁이고 사라집니다.
 
-<img src="docs/assets/Dew-preview.gif" width="360" alt="샘플 화면 오른쪽 위에 물방울 세 개가 차례로 떨어지며 글자와 격자가 휘는 모습">
+[<img src="docs/assets/Dew-preview.gif" width="720" alt="Dew 메뉴에서 내 화면에서 보기를 누르면 Mac 화면 오른쪽 위에 잔물결이 퍼지는 모습">](https://github.com/SieunKiim/dew-focus/raw/refs/heads/main/docs/assets/Dew-ripple.mp4)
 
-[물결 영상 보기 · MP4, 3초](https://github.com/SieunKiim/dew-focus/raw/refs/heads/main/docs/assets/Dew-ripple.mp4) · 샘플 화면에 실제 물결 효과를 적용했습니다. 알림마다 한 방울에서 세 방울까지 무작위로 떨어집니다.
+[전체 화면 녹화 보기 · MP4, 6초](https://github.com/SieunKiim/dew-focus/raw/refs/heads/main/docs/assets/Dew-ripple.mp4) · 메뉴 막대에서 **내 화면에서 보기**를 누르면 알림을 기다리지 않고 물결을 미리 볼 수 있습니다.
 
 Dew는 macOS 메뉴 막대에서 실행됩니다. 앱별로 물결을 켜고 끌 수 있고, 선택한 앱과 최근 끈 앱이 목록 위에 모입니다. 알림이 연달아 오면 약 2.2초 동안 한 번의 물결로 합칩니다.
 
